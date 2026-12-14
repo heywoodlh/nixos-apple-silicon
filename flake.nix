@@ -18,7 +18,11 @@
 
       forAllSystems = inputs.nixpkgs.lib.genAttrs systems;
 
-      mkInstallerBootstrapCustom = { system, extraModules ? [] }:
+      mkInstallerBootstrapCustom =
+        {
+          system,
+          extraModules ? [ ],
+        }:
         let
           installer-system = inputs.nixpkgs.lib.nixosSystem {
             inherit system;
@@ -38,7 +42,8 @@
                 nixpkgs.buildPlatform.system = system;
                 nixpkgs.overlays = [ outputs.overlays.default ];
               }
-            ] ++ extraModules;
+            ]
+            ++ extraModules;
           };
 
           config = installer-system.config;
@@ -92,14 +97,77 @@
               outputs.overlays.default
             ];
           };
+
+          gravityInstaller = inputs.nixpkgs.lib.nixosSystem {
+            inherit system;
+
+            specialArgs = {
+              modulesPath = inputs.nixpkgs + "/nixos/modules";
+            };
+
+            modules = [
+              (inputs.nixpkgs + "/nixos/modules/profiles/minimal.nix")
+              (inputs.nixpkgs + "/nixos/modules/profiles/installation-device.nix")
+              (inputs.nixpkgs + "/nixos/modules/installer/netboot/netboot.nix")
+              ./apple-silicon-support
+              {
+                nixpkgs.hostPlatform.system = "aarch64-linux";
+                nixpkgs.buildPlatform.system = system;
+                nixpkgs.overlays = [ outputs.overlays.default ];
+
+                hardware.asahi.enable = inputs.nixpkgs.lib.mkForce false;
+                hardware.gravity.enable = true;
+                hardware.gravity.m4 = true;
+                hardware.gravity.pkgsSystem = system;
+
+                # Live installer identity; no migration is ever performed.
+                system.stateVersion = "26.11";
+
+                # Keep the module available inside the installer so the target
+                # configuration can import it without network access.
+                environment.etc."nixos/apple-silicon-support".source = ./apple-silicon-support;
+              }
+            ];
+          };
+
+          gravityInstallerConfig = gravityInstaller.config;
+          gravityInstallerKernel = gravityInstallerConfig.boot.kernelPackages.kernel;
+          gravityInstallerPayload = pkgs.runCommand "gravity-installer-boot.bin" { } ''
+            test -f ${gravityInstallerKernel}/Image || { echo "missing kernel Image" >&2; exit 1; }
+            test -f ${gravityInstallerConfig.system.build.netbootRamdisk}/initrd || { echo "missing netboot initrd" >&2; exit 1; }
+
+            cat ${pkgs.m1n1-gravity}/lib/m1n1/m1n1.bin \
+                ${gravityInstallerKernel}/dtbs/apple/*.dtb \
+                ${gravityInstallerConfig.system.build.netbootRamdisk}/initrd \
+                ${gravityInstallerKernel}/Image \
+                > $out
+            printf 'chosen.bootargs=%s\n' ${
+              inputs.nixpkgs.lib.escapeShellArg (
+                inputs.nixpkgs.lib.concatStringsSep " " (
+                  gravityInstallerConfig.boot.kernelParams
+                  ++ [ "init=${gravityInstallerConfig.system.build.toplevel}/init" ]
+                )
+              )
+            } >> $out
+          '';
         in
         {
           linux-asahi = pkgs.linux-asahi.kernel;
           inherit (pkgs) uboot-asahi;
 
+          # Gravity Linux (M4-class Apple Silicon)
+          linux-gravity = pkgs.linux-gravity.kernel;
+          inherit (pkgs) m1n1-gravity mesa-gravity;
+
           installer-bootstrap = mkInstallerBootstrapCustom {
             inherit system;
           };
+
+          # Self-contained installer payload for /m1n1/boot.bin on an ESP
+          # created by Gravity's installer: m1n1 stage 2, the Apple DTBs, a
+          # netboot initrd that embeds the store as squashfs, the kernel, and
+          # a trailing chosen.bootargs block pointing at the installer init.
+          gravity-installer-boot = gravityInstallerPayload;
         }
       );
     };
